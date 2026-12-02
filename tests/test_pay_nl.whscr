@@ -1,0 +1,164 @@
+<?wh
+/* Test pay.nl
+   WebHare.bv developers can obtain credentials using:
+   Q secrets/load-into-webhare pay_nl
+
+   Without credentials we only verify that the provider is registered, as configuring it requires a connection to pay.nl
+   Note that we currently don't have a test account offering iDEAL so we can't actually run the full test at the moment.
+*/
+
+LOADLIB "wh::datetime.whlib";
+LOADLIB "wh::os.whlib";
+LOADLIB "wh::internet/urls.whlib";
+
+LOADLIB "mod::system/lib/configure.whlib";
+LOADLIB "mod::system/lib/testframework.whlib";
+
+LOADLIB "mod::tollium/lib/testframework.whlib";
+
+LOADLIB "mod::wrd/lib/payments.whlib";
+LOADLIB "mod::wrd/lib/internal/psptests.whlib";
+LOADLIB "mod::wrd/lib/internal/psp/psps.whlib";
+
+BOOLEAN offlineonly;
+FOREVERY(STRING envvar FROM ["TESTSECRET_PAY_NL_APIUSER","TESTSECRET_PAY_NL_APITOKEN","TESTSECRET_PAY_NL_SALESLOCATION"])
+  IF(GetEnvironmentVariable(envvar) = "")
+  {
+    Print(`*** Skipping some tests because ${envvar} is not set\n\n`);
+    offlineonly := TRUE;
+    BREAK;
+  }
+
+/* Payment API on the testframework's WRD schema. Unlike GetWRDTestPaymentAPI we don't set a paymenthandler,
+   as that one lives in webhare_testsuite */
+OBJECT FUNCTION GetPayNLTestPaymentAPI()
+{
+  RETURN GetPaymentAPI(testfw->wrdschema, [ providerfield := "PAYPROV.METHOD"
+                                          , paymentfield := "PAYDATA.DATA"
+                                          , firstchecktime := 1 //speed up the first time we can poll for status
+                                          ]);
+}
+
+MACRO SetupPaymentSchema()
+{
+  //Adds the PAYPROV and PAYDATA types (and WRD_CONTACT_PHONE) to the WRD schema created by the testframework
+  AddPaymentToTestWRDSchema(testfw->wrdschema);
+}
+
+MACRO TestRegistration()
+{
+  RECORD pspinfo := GetPSPInfo("psp_pay_nl:paynl");
+  TestEq("psp_pay_nl:paynl", pspinfo.tag);
+  TestEq(TRUE, pspinfo.js);
+  TestEq("mod::psp_pay_nl/tollium/config.xml#PayNLConfigExtension", pspinfo.configextensions);
+}
+
+ASYNC MACRO SetupPayNL()
+{
+  OBJECT paymentapi := GetPayNLTestPaymentAPI();
+  AWAIT ExpectScreenChange(+1, PTR paymentapi->RunManagePaymentProvidersDialog(GetTestController()));
+
+  AWAIT ExpectScreenChange(+1, PTR topscreen->addprovider->TolliumClick);
+  TT("methods")->value := "psp_pay_nl:paynl";
+  AWAIT ExpectScreenChange(0, PTR topscreen->TolliumExecuteSubmit);
+
+  IF(offlineonly) { //we can't store the provider without connecting to pay.nl, so just verify the configuration fields are there
+    TestEq(TRUE, ObjectExists(TT("at_code")));
+    TestEq(TRUE, ObjectExists(TT("at_token")));
+    TestEq(TRUE, ObjectExists(TT("service_id")));
+    AWAIT ExpectScreenChange(-1, PTR topscreen->TolliumExecuteCancel);
+    AWAIT ExpectScreenChange(-1, PTR topscreen->TolliumExecuteCancel);
+    RETURN;
+  }
+
+  TT("at_code")->value := GetTestSecret("PAY_NL_APIUSER");
+  TT("at_token")->value := GetTestSecret("PAY_NL_APITOKEN");
+  TT("service_id")->value := GetTestSecret("PAY_NL_SALESLOCATION");
+  TT("test")->value := TRUE;
+  TT("webhooks")->value := FALSE;
+
+  AWAIT ExpectScreenChange(-1, PTR topscreen->TolliumExecuteSubmit);
+  AWAIT ExpectScreenChange(-1, PTR topscreen->TolliumExecuteSubmit);
+
+  RunStandardPaymentMethodTests([ ignorestatuscheckresult := FALSE ]);
+}
+
+ASYNC MACRO TestPaymentPayNL()
+{
+  IF(offlineonly)
+    RETURN;
+
+  OBJECT paymentapi := GetPayNLTestPaymentAPI();
+
+  RECORD ARRAY methods := paymentapi->ListAllPaymentOptions();
+  RECORD idealmethod := SELECT * FROM methods WHERE ToUppercase(title) LIKE "IDEAL*";
+  TestEq(TRUE, RecordExists(idealmethod));
+
+  testfw->BeginWork();
+  OBJECT testperson := paymentapi->wrdschema->^wrd_person->CreateEntity(
+      [ wrd_gender := 1
+      , wrd_firstname := "John"
+      , wrd_lastname := "Doe"
+      , wrd_contact_email := "testbetaling@pay.nl"
+      , wrd_dateofbirth := MakeDate(1999,2,15)
+      , wrd_contact_phone := "0612345678"
+      ]);
+  OBJECT entity := paymentapi->paymenttype->CreateEntity(CELL[]);
+  testfw->CommitWork();
+
+  RECORD properrequest := [ paymentprovider := idealmethod.paymentprovider
+                          , paymentoptiontag := idealmethod.paymentoptiontag
+                          // , issuer := idealmethod.issuers[0].rowkey
+                          //Any page will do as long as it doesn't redirect, we check the payment ourselves using the _p parameter added to it
+                          , returnurl := ResolveToAbsoluteURL(GetPrimaryWebhareInterfaceURL(), "/.wh/ea/p/branding/webhare.svg")
+
+                          , ipaddress := "127.0.0.1"
+                          , wrdpersonentity := testperson
+                          , billingaddress := [ street := "Teststraat"
+                                              , city :="Testplaats"
+                                              , country := "NL"
+                                              , nr_detail := "1"
+                                              , zip := "8443 ER"
+                                              ]
+                          , orderlines := [[ title := "Product title", sku := "SKU 123", amount := 2, linetotal := 131.20 - 2m, vatpercentage := 21m ]
+                                          ,[ title := "Something else", sku := "", amount := 1, linetotal := 2m, vatpercentage := 21m ]
+                                          ]
+                          , orderid := "PAY1"
+                          ];
+  IF(testfw->debug)
+    Print("Planned return url: " || properrequest.returnurl || "\n");
+
+  RECORD paymentinstruction := paymentapi->StartPayment(entity->id, 131.20, properrequest);
+  TestEq(22, Length(entity->GetField("DATA").paymentref));
+  TestEq("pending", entity->GetField("DATA").status);
+
+  TestEq(TRUE, testfw->browser->ExecuteSubmitInstruction(paymentinstruction.submitinstruction));
+
+  //Should be at the pay.nl page
+  OBJECT paynlform := testfw->browser->QS("form[id=simulationForm]");
+  TestEq(TRUE, ObjectExists(paynlform), "Expecing a form#simulationForm");
+  testfw->browser->QS("input[name=token]")->SetAttribute("value", GetTestSecret("PAY_NL_APITOKEN"));
+  TestEQ(TRUE, testfw->browser->SubmitForm(testfw->browser->QS("button#formSubmit1"))); //success button
+
+  //We should be back at our return url
+  RECORD returninfo := paymentapi->GetReturnInfo(testfw->browser->href);
+  TestEq(TRUE, RecordExists(returninfo), "Expected to land on the return url, but got: " || testfw->browser->href);
+  TestEq(entity->id, returninfo.paymentid);
+  TestEq("approved", paymentapi->GetPaymentData(entity->id).status);
+  TestEq("approved", entity->GetField("DATA").status);
+
+  //Check the payment in the dialog
+  AWAIT ExpectScreenChange(+1, PTR paymentapi->RunShowPaymentDetailsDialog
+      ( GetTestController()
+      , entity->id));
+  //FIXME allow JS drivers to show data TestEqLike("?*", TT("paymentinfo")->contents->^paymentid->value);
+  AWAIT ExpectScreenChange(-1, PTR topscreen->TolliumExecuteSubmit);
+
+}
+
+
+RunTestframework([ PTR TestRegistration
+                 , PTR SetupPaymentSchema
+                 , PTR SetupPayNL
+                 , PTR TestPaymentPayNL
+                 ]);

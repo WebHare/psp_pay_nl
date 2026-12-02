@@ -1,0 +1,5 @@
+paymentProviders:
+  paynl:
+    driver: js/pay_nl.ts#PayNLDriver
+    configExtensions: tollium/config.xml#PayNLConfigExtension
+    title: Pay.nl

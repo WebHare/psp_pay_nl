@@ -3,12 +3,13 @@
   "version": "0.0.0",
   "description": "",
   "main": "",
-  "directories": {
-  },
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "author": "",
   "license": "unlicensed",
-  "private": true
+  "private": true,
+  "dependencies": {
+    "paynl-sdk": "^1.1.4"
+  }
 }

@@ -9,13 +9,16 @@
 
 LOADLIB "wh::datetime.whlib";
 LOADLIB "wh::os.whlib";
-LOADLIB "mod::tollium/lib/testframework.whlib";
+LOADLIB "wh::internet/urls.whlib";
 
+LOADLIB "mod::system/lib/configure.whlib";
 LOADLIB "mod::system/lib/testframework.whlib";
 
+LOADLIB "mod::tollium/lib/testframework.whlib";
+
+LOADLIB "mod::wrd/lib/payments.whlib";
 LOADLIB "mod::wrd/lib/internal/psptests.whlib";
 LOADLIB "mod::wrd/lib/internal/psp/psps.whlib";
-LOADLIB "mod::webhare_testsuite/lib/internal/wrdtesthelpers.whlib";
 
 BOOLEAN offlineonly;
 FOREVERY(STRING envvar FROM ["TESTSECRET_PAY_NL_APIUSER","TESTSECRET_PAY_NL_APITOKEN","TESTSECRET_PAY_NL_SALESLOCATION"])
@@ -25,6 +28,22 @@ FOREVERY(STRING envvar FROM ["TESTSECRET_PAY_NL_APIUSER","TESTSECRET_PAY_NL_APIT
     offlineonly := TRUE;
     BREAK;
   }
+
+/* Payment API on the testframework's WRD schema. Unlike GetWRDTestPaymentAPI we don't set a paymenthandler,
+   as that one lives in webhare_testsuite */
+OBJECT FUNCTION GetPayNLTestPaymentAPI()
+{
+  RETURN GetPaymentAPI(testfw->wrdschema, [ providerfield := "PAYPROV.METHOD"
+                                          , paymentfield := "PAYDATA.DATA"
+                                          , firstchecktime := 1 //speed up the first time we can poll for status
+                                          ]);
+}
+
+MACRO SetupPaymentSchema()
+{
+  //Adds the PAYPROV and PAYDATA types (and WRD_CONTACT_PHONE) to the WRD schema created by the testframework
+  AddPaymentToTestWRDSchema(testfw->wrdschema);
+}
 
 MACRO TestRegistration()
 {
@@ -36,7 +55,7 @@ MACRO TestRegistration()
 
 ASYNC MACRO SetupPayNL()
 {
-  OBJECT paymentapi := GetWRDTestPaymentAPI();
+  OBJECT paymentapi := GetPayNLTestPaymentAPI();
   AWAIT ExpectScreenChange(+1, PTR paymentapi->RunManagePaymentProvidersDialog(GetTestController()));
 
   AWAIT ExpectScreenChange(+1, PTR topscreen->addprovider->TolliumClick);
@@ -69,7 +88,7 @@ ASYNC MACRO TestPaymentPayNL()
   IF(offlineonly)
     RETURN;
 
-  OBJECT paymentapi := GetWRDTestPaymentAPI();
+  OBJECT paymentapi := GetPayNLTestPaymentAPI();
 
   RECORD ARRAY methods := paymentapi->ListAllPaymentOptions();
   RECORD idealmethod := SELECT * FROM methods WHERE ToUppercase(title) LIKE "IDEAL*";
@@ -90,7 +109,8 @@ ASYNC MACRO TestPaymentPayNL()
   RECORD properrequest := [ paymentprovider := idealmethod.paymentprovider
                           , paymentoptiontag := idealmethod.paymentoptiontag
                           // , issuer := idealmethod.issuers[0].rowkey
-                          , returnurl := GetWRDTestPaymentReturnURL(paymentapi)
+                          //Any page will do as long as it doesn't redirect, we check the payment ourselves using the _p parameter added to it
+                          , returnurl := ResolveToAbsoluteURL(GetPrimaryWebhareInterfaceURL(), "/.wh/ea/p/branding/webhare.svg")
 
                           , ipaddress := "127.0.0.1"
                           , wrdpersonentity := testperson
@@ -120,9 +140,11 @@ ASYNC MACRO TestPaymentPayNL()
   testfw->browser->QS("input[name=token]")->SetAttribute("value", GetTestSecret("PAY_NL_APITOKEN"));
   TestEQ(TRUE, testfw->browser->SubmitForm(testfw->browser->QS("button#formSubmit1"))); //success button
 
-  RECORD status := DecodeJSONBlob(testfw->browser->content);
-  TestEq(entity->id, status.returninfo.paymentid);
-  TestEq("approved", status.payinfo.status);
+  //We should be back at our return url
+  RECORD returninfo := paymentapi->GetReturnInfo(testfw->browser->href);
+  TestEq(TRUE, RecordExists(returninfo), "Expected to land on the return url, but got: " || testfw->browser->href);
+  TestEq(entity->id, returninfo.paymentid);
+  TestEq("approved", paymentapi->GetPaymentData(entity->id).status);
   TestEq("approved", entity->GetField("DATA").status);
 
   //Check the payment in the dialog
@@ -136,7 +158,7 @@ ASYNC MACRO TestPaymentPayNL()
 
 
 RunTestframework([ PTR TestRegistration
-                 , PTR CreateWRDTestSchema
+                 , PTR SetupPaymentSchema
                  , PTR SetupPayNL
                  , PTR TestPaymentPayNL
                  ]);

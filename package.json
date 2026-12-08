@@ -10,6 +10,6 @@
   "license": "unlicensed",
   "private": true,
   "dependencies": {
-    "paynl-sdk": "^1.1.4"
+    "paynl-sdk": "^2.0.3"
   }
 }

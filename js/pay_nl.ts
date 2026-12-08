@@ -115,9 +115,9 @@ export class PayNLDriver implements PSPDriver<PayNLMeta> {
     const req: OrderCreateOptions = {
       serviceId: this.config.serviceId,
       amount: { value: amountInCents, currency: "EUR" },
-      returnUrl: request.returnURL,
+      returnUrl: request.returnUrl, //returnURL only exists since WebHare 6.2
       description: request.orderId,
-      ...(this.config.webhooks ? { exchangeUrl: request.pushURL } : null),
+      ...(this.config.webhooks ? { exchangeUrl: request.pushUrl } : null),
       paymentMethod: { id: parseInt(request.method) },
       customer: { ipAddress: request.ipAddress },
       integration: { test: this.config.test },

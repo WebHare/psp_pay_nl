@@ -2,13 +2,13 @@
 /* Test pay.nl
    WebHare.bv developers can obtain credentials using:
    Q secrets/load-into-webhare pay_nl
+   (Q is an alias for /opt/webhare-cloud/webhare-cue/bin/cue.sh)
 
    Without credentials we only verify that the provider is registered, as configuring it requires a connection to pay.nl
-   Note that we currently don't have a test account offering iDEAL so we can't actually run the full test at the moment.
+   Completing the payment in the pay.nl sandbox also requires PAY_NL_SLSECRET, the secret of the sales location.
 */
 
 LOADLIB "wh::datetime.whlib";
-LOADLIB "wh::os.whlib";
 LOADLIB "wh::internet/urls.whlib";
 
 LOADLIB "mod::system/lib/configure.whlib";
@@ -21,10 +21,10 @@ LOADLIB "mod::wrd/lib/internal/psptests.whlib";
 LOADLIB "mod::wrd/lib/internal/psp/psps.whlib";
 
 BOOLEAN offlineonly;
-FOREVERY(STRING envvar FROM ["TESTSECRET_PAY_NL_APIUSER","TESTSECRET_PAY_NL_APITOKEN","TESTSECRET_PAY_NL_SALESLOCATION"])
-  IF(GetEnvironmentVariable(envvar) = "")
+FOREVERY(STRING secret FROM ["PAY_NL_APIUSER","PAY_NL_APITOKEN","PAY_NL_SALESLOCATION"])
+  IF(GetTestSecret(secret) = "") //checks both `wh debug set-secret` and TESTSECRET_ environment variables
   {
-    Print(`*** Skipping some tests because ${envvar} is not set\n\n`);
+    Print(`*** Skipping some tests because test secret ${secret} is not set\n\n`);
     offlineonly := TRUE;
     BREAK;
   }
@@ -134,11 +134,26 @@ ASYNC MACRO TestPaymentPayNL()
 
   TestEq(TRUE, testfw->browser->ExecuteSubmitInstruction(paymentinstruction.submitinstruction));
 
-  //Should be at the pay.nl page
-  OBJECT paynlform := testfw->browser->QS("form[id=simulationForm]");
-  TestEq(TRUE, ObjectExists(paynlform), "Expecing a form#simulationForm");
-  testfw->browser->QS("input[name=token]")->SetAttribute("value", GetTestSecret("PAY_NL_APITOKEN"));
-  TestEQ(TRUE, testfw->browser->SubmitForm(testfw->browser->QS("button#formSubmit1"))); //success button
+  //Should be at the pay.nl sandbox page, which lets us choose the resulting payment status
+  OBJECT paynlform := testfw->browser->QS("form[action$='/update-status']");
+  TestEq(TRUE, ObjectExists(paynlform), "Expecting the pay.nl sandbox form posting to .../update-status");
+
+  //Setting the status requires the secret of the sales location (not the API token)
+  IF(GetTestSecret("PAY_NL_SLSECRET") = "")
+  {
+    Print("*** Skipping the rest of the payment test because test secret PAY_NL_SLSECRET is not set\n\n");
+    RETURN;
+  }
+  testfw->browser->QS("input[name=secret]")->SetAttribute("value", GetTestSecret("PAY_NL_SLSECRET"));
+  testfw->browser->QS("input[name=paymentStatus][value=captured]")->SetAttribute("checked", "checked");
+  TestEQ(TRUE, testfw->browser->SubmitForm(testfw->browser->QS("form[action$='/update-status'] button[type=submit]")));
+  OBJECT sandboxalert := testfw->browser->QS("#message-container[role=alert]");
+  TestEq(FALSE, ObjectExists(sandboxalert) AND sandboxalert->textcontent LIKE "*secret*", "pay.nl rejected PAY_NL_SLSECRET");
+
+  //The sandbox returns to its own page after updating the status, 'Ga verder naar de website' takes us back to the shop
+  OBJECT continuelink := testfw->browser->QS("a[href*='/from/payment/']");
+  IF(ObjectExists(continuelink))
+    TestEq(TRUE, testfw->browser->GotoWebPage(continuelink->GetAttribute("href")));
 
   //We should be back at our return url
   RECORD returninfo := paymentapi->GetReturnInfo(testfw->browser->href);

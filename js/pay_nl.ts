@@ -1,12 +1,11 @@
 import type { PSPCheckResult, PSPDriver, PSPPushResult, PSPRequest, PSPPayResult, PSPWebRequest, PSPMethod } from "@webhare/psp-base";
 import { logDebug } from "@webhare/services";
-import { sleep } from "@webhare/std";
+import { Money } from "@webhare/std";
 
-/* WARNING Paynl is fully a singleton, so all code shares the actual same instance. can't safely use more than one paynl connection in a process
-
-   See https://www.npmjs.com/package/paynl-sdk for the basic payment flow */
-import * as Paynl from "paynl-sdk";
-import type { TransactionStart } from "paynl-sdk/lib/datatypes/transaction-start";
+/* Uses the paynl-sdk 2.x API, see https://github.com/paynl/nodejs-sdk and https://developer.pay.nl/reference
+   The SDK uses the global fetch(), so enable the 'wrq' debug flag to see all traffic to pay.nl (note that it logs the
+   Authorization header, which contains the API token) */
+import { ApiError, createPayNLClient, type OrderCreateOptions, type PayNLProvider } from "paynl-sdk";
 
 interface PayNLConfig {
   atCode: string;
@@ -17,14 +16,60 @@ interface PayNLConfig {
 }
 
 interface PayNLMeta {
+  /** The pay.nl order id. Payments started with paynl-sdk 1.x stored a transaction id (EX-... or a number) which
+      Orders.get() still accepts */
   transactionId: string;
+}
+
+type PayNLOrderStatus = Awaited<ReturnType<PayNLProvider["Orders"]["status"]>>;
+
+const statusTimeout = 5000;
+
+/** Convert pay.nl API errors (which carry their details in the response body) to a readable error */
+function toError(error: unknown, context: string): Error {
+  if (error instanceof ApiError) {
+    logDebug("psp_pay_nl:paynlerror", { context, statusCode: error.statusCode, statusText: error.statusText, body: error.body });
+    const violations = error.body.violations?.map(v => `${v.propertyPath}: ${v.message}`).join(", ");
+    const message = [error.body.title, error.body.detail, violations].filter(Boolean).join(" ");
+    return new Error(`pay.nl ${context} failed: HTTP ${error.statusCode} ${error.statusText} - ${error.body.code}: ${message}`, { cause: error });
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      reject(new Error("Timeout"));
+    }, ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Map a pay.nl order/transaction status to a PSP check result. See https://developer.pay.nl/docs/transaction-statuses */
+function mapStatus(status: PayNLOrderStatus): PSPCheckResult {
+  const code = status.code;
+  if (code === 100) //PAID
+    return { setStatus: "approved" };
+  if (code !== null && code < 0) //CANCEL, EXPIRED, DENIED, ...
+    return { setStatus: "failed" };
+  if (code !== null && code > 0) //PENDING, AUTHORIZE, VERIFY... - still waiting for an update
+    return {};
+  throw new Error(`Unknown pay.nl status, code: ${code}, action: ${status.action}`);
 }
 
 export class PayNLDriver implements PSPDriver<PayNLMeta> {
   readonly config: PayNLConfig;
+  readonly payNL: PayNLProvider;
 
   constructor(config: PayNLConfig) {
     this.config = config;
+    this.payNL = createPayNLClient({ username: config.atCode, password: config.atToken });
   }
 
   /** Connect to the remote, return settings or error */
@@ -37,51 +82,61 @@ export class PayNLDriver implements PSPDriver<PayNLMeta> {
       if (!(boolfield in this.config))
         return { error: "Incomplete configuration, missing " + boolfield };
 
-    Paynl.Config.setApiToken(this.config.atToken);
-    Paynl.Config.setServiceId(this.config.serviceId);
+    let serviceconfig;
+    try {
+      serviceconfig = await this.payNL.Service.getConfig(this.config.serviceId);
+    } catch (e) {
+      return { error: toError(e, "getConfig").message };
+    }
 
     const methods: PSPMethod[] = [];
-    await Paynl.Paymentmethods.getList().forEach((method) => {
-      methods.push({ rowkey: String(method.id satisfies number), title: method.name, requirements: ["ipAddress"] });
-    });
+    for (const option of serviceconfig.checkoutOptions)
+      for (const method of option.paymentMethods)
+        if (!methods.some(m => m.rowkey === String(method.id)))
+          methods.push({ rowkey: String(method.id), title: method.name, requirements: ["ipAddress"] });
 
     return { methods, isLive: !this.config.test };
   }
 
   /** Run a new payment request */
   async startPayment(request: PSPRequest): Promise<PSPPayResult<PayNLMeta>> {
-    Paynl.Config.setApiToken(this.config.atToken);
-    Paynl.Config.setServiceId(this.config.serviceId);
-
     if (!request.ipAddress)
       throw new Error("Missing IP address");
 
-    return await new Promise<PSPPayResult<PayNLMeta>>((resolve, reject) => {
-      const req: TransactionStart = {
-        amount: parseFloat(request.toPay.toString()),
-        returnUrl: request.returnUrl,
-        ipAddress: request.ipAddress!,
-        description: request.orderId,
-        ...(this.config.webhooks ? { exchangeUrl: request.pushUrl } : null),
-        paymentMethodId: parseInt(request.method),
-        testMode: this.config.test
-      };
+    const amountInCents = Money.multiply(request.toPay, "100").toNumber();
+    if (!Number.isInteger(amountInCents))
+      throw new Error(`Amount ${request.toPay.toString()} has more than 2 decimals`);
 
-      for (const extrafield of ["extra1", "extra2", "extra3"] as const)
-        if (request.extraPspData?.[extrafield])
-          req[extrafield] = request.extraPspData[extrafield]?.toString();
+    const extras: Record<string, string> = {};
+    for (const extrafield of ["extra1", "extra2", "extra3"] as const)
+      if (request.extraPspData?.[extrafield])
+        extras[extrafield] = String(request.extraPspData[extrafield]);
 
-      logDebug("psp_pay_nl:paynlrequest", { req });
-      Paynl.Transaction.start(req).subscribe(result => {
-        logDebug("psp_pay_nl:paynlreponse", { result });
-        resolve({
-          navigateTo: { type: "redirect", url: result.paymentURL },
-          paymentMetadata: { transactionId: result.transactionId }
-        });
-      }, error => {
-        reject(error as Error);
-      });
-    });
+    const req: OrderCreateOptions = {
+      serviceId: this.config.serviceId,
+      amount: { value: amountInCents, currency: "EUR" },
+      returnUrl: request.returnURL,
+      description: request.orderId,
+      ...(this.config.webhooks ? { exchangeUrl: request.pushURL } : null),
+      paymentMethod: { id: parseInt(request.method) },
+      customer: { ipAddress: request.ipAddress },
+      integration: { test: this.config.test },
+      ...(Object.keys(extras).length ? { stats: extras } : null)
+    };
+
+    logDebug("psp_pay_nl:paynlrequest", { req });
+    let order;
+    try {
+      order = await this.payNL.Orders.create(req);
+    } catch (e) {
+      throw toError(e, "Orders.create");
+    }
+    logDebug("psp_pay_nl:paynlreponse", { order });
+
+    return {
+      navigateTo: { type: "redirect", url: order.links.redirect },
+      paymentMetadata: { transactionId: order.id }
+    };
   }
 
   async processReturn(paymeta: PayNLMeta, req: PSPWebRequest): Promise<PSPCheckResult> {
@@ -96,36 +151,17 @@ export class PayNLDriver implements PSPDriver<PayNLMeta> {
       response: new Response("TRUE", { headers: { "content-type": "text/plain" } })
     };
   }
+
   async checkStatus(paymeta: PayNLMeta): Promise<PSPCheckResult> {
-    Paynl.Config.setApiToken(this.config.atToken);
-    Paynl.Config.setServiceId(this.config.serviceId);
-
-    const timeout = sleep(5000).then(() => {
-      logDebug("psp_pay_nl:paynltimeout", { paymeta });
-      throw new Error("Timeout");
-    });
-
-    const check = new Promise<PSPCheckResult>((resolve, reject) => {
-      logDebug("psp_pay_nl:paynl.transactionget", { paymeta });
-      Paynl.Transaction.get(paymeta.transactionId).subscribe(result => {
-        logDebug("psp_pay_nl:paynlresult", { paymeta, result });
-        if (result.isPaid()) {
-          resolve({
-            setStatus: "approved",
-            //@ts-ignore -- cardBrand exists in practice https://github.com/paynl/nodejs-sdk/issues/26
-            cardIssuer: String(result.paymentDetails.cardBrand || ''),
-            cardNumber: result.paymentDetails.identifierPublic
-          });
-        } else if (result.isCanceled())
-          resolve({ setStatus: "failed" });
-        else if (result.isPending())
-          resolve({}); ///still waiting for an update
-        else //unknown status
-          reject(new Error(`Unknown result, state: ${result.paymentDetails.state}, stateName: ${result.paymentDetails.stateName}`));
-
-      }, error => reject(error as Error));
-    });
-
-    return Promise.race([check, timeout]);
+    logDebug("psp_pay_nl:paynl.orderget", { paymeta });
+    let order;
+    try {
+      order = await withTimeout(this.payNL.Orders.get(paymeta.transactionId), statusTimeout,
+        () => logDebug("psp_pay_nl:paynltimeout", { paymeta }));
+    } catch (e) {
+      throw toError(e, "Orders.get");
+    }
+    logDebug("psp_pay_nl:paynlresult", { paymeta, order });
+    return mapStatus(order.status);
   }
 }

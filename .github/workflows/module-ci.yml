@@ -1,7 +1,10 @@
 name: Module CI
 
 on:
+  # Only main is tested on push, other branches (eg. automerge/) are tested by their pull request. Without this
+  # filter a pushed branch with a pull request would be tested twice, once for each event
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

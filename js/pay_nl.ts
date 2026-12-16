@@ -1,4 +1,4 @@
-import type { PSPCheckResult, PSPDriver, PSPPushResult, PSPRequest, PSPPayResult, PSPWebRequest, PSPMethod } from "@webhare/psp-base";
+import type { PSPAddressFormat, PSPCheckResult, PSPDriver, PSPPushResult, PSPRequest, PSPPayResult, PSPWebRequest, PSPMethod } from "@webhare/psp-base";
 import { logDebug } from "@webhare/services";
 import { Money } from "@webhare/std";
 
@@ -63,6 +63,37 @@ function mapStatus(status: PayNLOrderStatus): PSPCheckResult {
   throw new Error(`Unknown pay.nl status, code: ${code}, action: ${status.action}`);
 }
 
+/** Pay.nl has no separate infix, so it goes in front of the last name ('van der' 'Berg' -> 'van der Berg') */
+function getLastName(request: PSPRequest): string | undefined {
+  return [request.infix, request.lastName].filter(Boolean).join(" ") || undefined;
+}
+
+/** The customer as known to WRD (wrdpersonentity/wrdpersonfields of the payment), so the order can be found back in
+    my.pay.nl and Pay.nl can prefill its payment pages */
+function getCustomer(request: PSPRequest): OrderCreateOptions["customer"] {
+  return {
+    ipAddress: request.ipAddress,
+    ...(request.email ? { email: request.email } : null),
+    ...(request.firstName ? { firstName: request.firstName } : null),
+    ...(getLastName(request) ? { lastName: getLastName(request) } : null),
+    ...(request.lang ? { language: request.lang.substring(0, 2).toUpperCase() } : null), //ISO 639-1, eg 'nl' or 'en-US' -> 'NL', 'EN'
+    ...(request.customerId ? { reference: request.customerId } : null)
+  };
+}
+
+function getPostalAddress(request: PSPRequest, address: PSPAddressFormat): NonNullable<OrderCreateOptions["order"]>["invoiceAddress"] {
+  return {
+    ...(request.firstName ? { firstName: request.firstName } : null),
+    ...(getLastName(request) ? { lastName: getLastName(request) } : null),
+    street: address.street || null,
+    streetNumber: address.houseNumber || address.nrDetail || null,
+    zipCode: address.zip || null,
+    city: address.city || null,
+    country: address.country || null,
+    ...(address.state ? { region: address.state } : null)
+  };
+}
+
 export class PayNLDriver implements PSPDriver<PayNLMeta> {
   readonly config: PayNLConfig;
   readonly payNL: PayNLProvider;
@@ -119,7 +150,8 @@ export class PayNLDriver implements PSPDriver<PayNLMeta> {
       description: request.orderId,
       ...(this.config.webhooks ? { exchangeUrl: request.pushUrl } : null),
       paymentMethod: { id: parseInt(request.method) },
-      customer: { ipAddress: request.ipAddress },
+      customer: getCustomer(request),
+      ...(request.billingAddress ? { order: { invoiceAddress: getPostalAddress(request, request.billingAddress) } } : null),
       integration: { test: this.config.test },
       ...(Object.keys(extras).length ? { stats: extras } : null)
     };

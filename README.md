@@ -12,6 +12,11 @@ The driver can also be used directly with the generic `wrd:js` provider using
 { "atCode": "AT-....", "atToken": "...", "serviceId": "SL-....", "test": false, "webhooks": true }
 ```
 
+## Customer data
+The customer's name and e-mail address (from `wrdpersonentity` or `wrdpersonfields` of the payment) and the
+`billingaddress` are sent to pay.nl as the order's customer and invoice address, so the payment can be found back
+in my.pay.nl. The infix is put in front of the last name, as pay.nl has no separate field for it.
+
 ## extraPspData
 The fields `extra1`, `extra2` and `extra3` of the payment request can be set through `extraPspData`.
 
